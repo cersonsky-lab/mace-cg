@@ -30,6 +30,24 @@ from e3nn.io import CartesianTensor
 # Built once at import time; Clebsch-Gordan construction is expensive.
 _SYMMETRIC_RANK2_CONVERTER = CartesianTensor("ij=ji")
 
+# CartesianTensor.from_cartesian() rebuilds an o3.ReducedTensorProducts
+# (with TorchScript/FX codegen) on every call unless an rtp is passed, which
+# made each rank-2 conversion cost tens of milliseconds. Cache the change of
+# basis instead, per dtype/device.
+_RANK2_CHANGE_OF_BASIS: dict = {}
+
+
+def _symmetric_rank2_from_cartesian(tensor: torch.Tensor) -> torch.Tensor:
+    key = (tensor.dtype, tensor.device)
+    q = _RANK2_CHANGE_OF_BASIS.get(key)
+    if q is None:
+        if not _RANK2_CHANGE_OF_BASIS:
+            rtp = _SYMMETRIC_RANK2_CONVERTER.reduced_tensor_products()
+            _RANK2_CHANGE_OF_BASIS["_base"] = rtp.change_of_basis.flatten(-2)
+        q = _RANK2_CHANGE_OF_BASIS["_base"].to(dtype=tensor.dtype, device=tensor.device)
+        _RANK2_CHANGE_OF_BASIS[key] = q
+    return tensor.flatten(-2) @ q.T
+
 
 def quaternion_to_matrix(q: torch.Tensor, eps: float = 1.0e-12) -> torch.Tensor:
     q = q / torch.clamp(torch.linalg.vector_norm(q, dim=-1, keepdim=True), min=eps)
@@ -192,8 +210,7 @@ def quadrupole_tensor_to_irreps(
     norm = torch.linalg.matrix_norm(traceless, ord="fro", dim=(-2, -1))
     normalized = traceless / norm.clamp_min(eps)[..., None, None]
 
-    converter = _SYMMETRIC_RANK2_CONVERTER
-    irreps = converter.from_cartesian(normalized)
+    irreps = _symmetric_rank2_from_cartesian(normalized)
     irreps = irreps.clone()
     irreps[..., :1] = norm[..., None]
     return irreps
@@ -227,8 +244,7 @@ def cartesian_tensor_to_irreps(
 
     normalized_tensor = tensor / trace.clamp_min(eps)[..., None, None]
 
-    converter = _SYMMETRIC_RANK2_CONVERTER
-    return converter.from_cartesian(normalized_tensor)
+    return _symmetric_rank2_from_cartesian(normalized_tensor)
 
 
 def inertia_edge_invariants(
